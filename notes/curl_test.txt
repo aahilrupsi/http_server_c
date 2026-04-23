@@ -1,0 +1,22 @@
+aahil@aahils-Air http_server_c % curl -v http://localhost:8082/
+* Host localhost:8082 was resolved.
+* IPv6: ::1
+* IPv4: 127.0.0.1
+*   Trying [::1]:8082...
+* connect to ::1 port 8082 from ::1 port 50895 failed: Connection refused
+*   Trying 127.0.0.1:8082...
+* Connected to localhost (127.0.0.1) port 8082
+> GET / HTTP/1.1
+> Host: localhost:8082
+> User-Agent: curl/8.7.1
+> Accept: */*
+> 
+* Request completely sent off
+< HTTP/1.1 200 OK
+< Content-Length: 2
+< Connection: close
+< 
+* Closing connection
+OK%                                                                                                                                                                                                             
+aahil@aahils-Air http_server_c % curl http://localhost:8082/ 
+OK%                                                        

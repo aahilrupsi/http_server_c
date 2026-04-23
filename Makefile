@@ -1,7 +1,7 @@
 CC      = clang
 CFLAGS  = -Wall -Wextra -Wpedantic -std=c11
 
-SRC     = src/main.c src/http_parser.c
+SRC     = src/main.c src/http_parser.c src/router.c
 TARGET  = server
 
 .PHONY: all debug test clean
