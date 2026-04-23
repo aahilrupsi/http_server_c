@@ -1,0 +1,26 @@
+The TCP handshake and retransmission are handled entirely by the kernel — you never touch them.                                                                                         
+                                                                                                                                                                                        
+  The Layering                                                                                                                                                                            
+                                                                                                                                                                                          
+  Your code          →  "give me a socket, send these bytes"                                                                                                                              
+  ─────────────────────────────────────────────────────────                                                                                                                             
+  OS kernel / TCP    →  SYN, SYN-ACK, ACK                                                                                                                                                 
+                        sequence numbers                                                                                                                                                
+                        retransmission on packet loss                                                                                                                                     
+                        flow control (receiver window)                                                                                                                                    
+                        congestion control                                                                                                                                                
+                        reordering out-of-order packets                                                                                                                                   
+  ─────────────────────────────────────────────────────────                                                                                                                               
+  Network hardware   →  actual IP packets on the wire                                                                                                                                     
+                                                                                                                                                                                          
+  When you call socket(AF_INET, SOCK_STREAM, 0), the SOCK_STREAM part is you saying "I want a TCP socket." From that point on, the kernel owns everything below your read()/write() calls.
+
+  When you call write(conn_fd, buf, n), you're handing bytes to the kernel. The kernel:
+  - Breaks them into segments
+  - Assigns sequence numbers
+  - Sends them
+  - Waits for ACKs
+  - Retransmits anything that doesn't get acknowledged
+  - Reassembles received segments in order before surfacing them to your read()
+
+  By the time read() returns data to you, it is already in order, already verified, already complete. TCP guarantees that or blocks until it can.
