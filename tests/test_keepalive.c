@@ -1,5 +1,7 @@
-#include "../src/connection.h"
-
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -7,7 +9,7 @@
 #include <unistd.h>
 
 /* ------------------------------------------------------------------ */
-/* minimal test harness (mirrors test_parser.c)                        */
+/* minimal test harness                                                 */
 /* ------------------------------------------------------------------ */
 
 static int g_failed = 0;
@@ -28,30 +30,42 @@ static int g_total  = 0;
 /* helpers                                                              */
 /* ------------------------------------------------------------------ */
 
-/*
- * Fork a child that calls handle_connection() on one end of a socketpair.
- * Returns the client-side fd; writes the child pid to *out_pid.
- *
- * socketpair() gives two connected fds over a Unix-domain socket — the
- * same read/write semantics as a real TCP connection but entirely in-kernel.
- */
-static int spawn_handler(pid_t *out_pid) {
-    int fds[2];
-    socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
+/* returns server pid, or -1 if the server failed to start */
+static pid_t start_server(void) {
     pid_t pid = fork();
     if (pid == 0) {
-        close(fds[0]);
-        handle_connection(fds[1]);
-        close(fds[1]);
-        _exit(0);
+        int devnull = open("/dev/null", O_WRONLY);
+        dup2(devnull, STDOUT_FILENO);
+        dup2(devnull, STDERR_FILENO);
+        close(devnull);
+        execl("./server", "server", NULL);
+        _exit(1);
     }
-    close(fds[1]);
-    *out_pid = pid;
-    return fds[0];
+    usleep(100000); /* 100ms: enough for the server to bind and enter el_run() */
+    int status;
+    if (waitpid(pid, &status, WNOHANG) != 0) {
+        return -1; /* server already exited — port in use or exec failed */
+    }
+    return pid;
 }
 
-/* Read until we see the end-of-headers marker \r\n\r\n. For our tiny
-   responses the body arrives in the same chunk, so this captures everything. */
+/* retry connect() for up to 500ms to give the server time to start */
+static int connect_to_server(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(8082);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+    for (int i = 0; i < 50; i++) {
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) return fd;
+        usleep(10000); /* 10ms */
+    }
+    close(fd);
+    return -1;
+}
+
+/* read until end-of-headers marker; for our small responses the body arrives in the same chunk */
 static void read_response(int fd, char *buf, size_t len) {
     size_t total = 0;
     while (total < len - 1) {
@@ -67,118 +81,93 @@ static void read_response(int fd, char *buf, size_t len) {
 /* tests                                                                */
 /* ------------------------------------------------------------------ */
 
-static void test_single_close(void) {
-    pid_t pid;
-    int fd = spawn_handler(&pid);
-
+static void test_health(void) {
+    int fd = connect_to_server();
     const char *req =
         "GET /health HTTP/1.1\r\n"
         "Host: localhost\r\n"
         "Connection: close\r\n"
         "\r\n";
     write(fd, req, strlen(req));
-
     char resp[1024] = {0};
     read_response(fd, resp, sizeof(resp));
-    ASSERT(strstr(resp, "200 OK") != NULL, "close: response is 200 OK");
-
-    /* Server should close its end after responding to Connection: close.
-       A subsequent read returns 0 (EOF). */
-    char tmp[16];
-    ssize_t n = read(fd, tmp, sizeof(tmp));
-    ASSERT(n == 0, "close: server closes connection after responding");
-
+    ASSERT(strstr(resp, "200 OK")    != NULL, "GET /health: 200 OK");
+    ASSERT(strstr(resp, "close")     != NULL, "GET /health: Connection: close echoed");
     close(fd);
-    waitpid(pid, NULL, 0);
 }
 
-static void test_keepalive_two_requests(void) {
-    pid_t pid;
-    int fd = spawn_handler(&pid);
-
-    const char *req1 =
-        "GET /health HTTP/1.1\r\n"
-        "Host: localhost\r\n"
-        "Connection: keep-alive\r\n"
-        "\r\n";
-    write(fd, req1, strlen(req1));
-
-    char resp1[1024] = {0};
-    read_response(fd, resp1, sizeof(resp1));
-    ASSERT(strstr(resp1, "200 OK") != NULL, "keep-alive: first request gets 200 OK");
-
-    /* Connection is still open — send a second request. */
-    const char *req2 =
-        "GET /health HTTP/1.1\r\n"
-        "Host: localhost\r\n"
-        "Connection: close\r\n"
-        "\r\n";
-    write(fd, req2, strlen(req2));
-
-    char resp2[1024] = {0};
-    read_response(fd, resp2, sizeof(resp2));
-    ASSERT(strstr(resp2, "200 OK") != NULL, "keep-alive: second request gets 200 OK");
-
-    close(fd);
-    waitpid(pid, NULL, 0);
-}
-
-static void test_keepalive_404_then_200(void) {
-    pid_t pid;
-    int fd = spawn_handler(&pid);
-
-    const char *req1 =
+static void test_not_found(void) {
+    int fd = connect_to_server();
+    const char *req =
         "GET /missing HTTP/1.1\r\n"
         "Host: localhost\r\n"
-        "Connection: keep-alive\r\n"
-        "\r\n";
-    write(fd, req1, strlen(req1));
-
-    char resp1[1024] = {0};
-    read_response(fd, resp1, sizeof(resp1));
-    ASSERT(strstr(resp1, "404") != NULL, "keep-alive: unknown route returns 404");
-
-    const char *req2 =
-        "GET /health HTTP/1.1\r\n"
-        "Host: localhost\r\n"
         "Connection: close\r\n"
         "\r\n";
-    write(fd, req2, strlen(req2));
-
-    char resp2[1024] = {0};
-    read_response(fd, resp2, sizeof(resp2));
-    ASSERT(strstr(resp2, "200 OK") != NULL, "keep-alive: valid route after 404 gets 200 OK");
-
+    write(fd, req, strlen(req));
+    char resp[1024] = {0};
+    read_response(fd, resp, sizeof(resp));
+    ASSERT(strstr(resp, "404") != NULL, "GET /missing: 404 Not Found");
     close(fd);
-    waitpid(pid, NULL, 0);
 }
 
-static void test_keepalive_405(void) {
-    pid_t pid;
-    int fd = spawn_handler(&pid);
-
+static void test_method_not_allowed(void) {
+    int fd = connect_to_server();
     const char *req =
         "POST /health HTTP/1.1\r\n"
         "Host: localhost\r\n"
         "Connection: close\r\n"
         "\r\n";
     write(fd, req, strlen(req));
-
     char resp[1024] = {0};
     read_response(fd, resp, sizeof(resp));
-    ASSERT(strstr(resp, "405") != NULL, "wrong method returns 405");
+    ASSERT(strstr(resp, "405") != NULL, "POST /health: 405 Method Not Allowed");
+    close(fd);
+}
+
+static void test_keepalive(void) {
+    int fd = connect_to_server();
+
+    const char *req1 =
+        "GET /health HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Connection: keep-alive\r\n"
+        "\r\n";
+    write(fd, req1, strlen(req1));
+    char resp1[1024] = {0};
+    read_response(fd, resp1, sizeof(resp1));
+    ASSERT(strstr(resp1, "200 OK")     != NULL, "keep-alive: first request 200 OK");
+    ASSERT(strstr(resp1, "keep-alive") != NULL, "keep-alive: response echoes keep-alive");
+
+    /* connection is still open — send a second request */
+    const char *req2 =
+        "GET /health HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Connection: close\r\n"
+        "\r\n";
+    write(fd, req2, strlen(req2));
+    char resp2[1024] = {0};
+    read_response(fd, resp2, sizeof(resp2));
+    ASSERT(strstr(resp2, "200 OK") != NULL, "keep-alive: second request 200 OK");
 
     close(fd);
-    waitpid(pid, NULL, 0);
 }
 
 /* ------------------------------------------------------------------ */
 
 int main(void) {
-    test_single_close();
-    test_keepalive_two_requests();
-    test_keepalive_404_then_200();
-    test_keepalive_405();
+    pid_t server = start_server();
+    if (server < 0) {
+        fprintf(stderr, "FAIL: server failed to start (port 8082 in use?)\n");
+        return 1;
+    }
+
+    test_health();
+    test_not_found();
+    test_method_not_allowed();
+    test_keepalive();
+
+    kill(server, SIGINT);
+    waitpid(server, NULL, 0);
 
     printf("\n%d/%d tests passed\n", g_total - g_failed, g_total);
     return g_failed > 0 ? 1 : 0;

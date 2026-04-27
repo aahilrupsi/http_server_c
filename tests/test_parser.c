@@ -87,6 +87,34 @@ static void test_header_case_insensitive(void) {
     ASSERT(get_header(&req, "CONTENT-TYPE") != NULL,  "header case: lookup uppercase");
 }
 
+static void test_body_incomplete(void) {
+    /* headers arrived, but body is shorter than Content-Length */
+    const char *raw =
+        "POST /submit HTTP/1.1\r\n"
+        "Content-Length: 50\r\n"
+        "\r\n"
+        "tooshort";
+
+    http_request_t req;
+    parse_result_t res = parse_request(raw, strlen(raw), &req);
+    ASSERT(res == PARSE_BODY_INCOMPLETE, "body incomplete: returns PARSE_BODY_INCOMPLETE");
+}
+
+static void test_body_complete(void) {
+    /* Content-Length exactly matches available bytes */
+    const char *raw =
+        "POST /submit HTTP/1.1\r\n"
+        "Content-Length: 5\r\n"
+        "\r\n"
+        "hello";
+
+    http_request_t req;
+    parse_result_t res = parse_request(raw, strlen(raw), &req);
+    ASSERT(res == PARSE_OK,                        "body complete: returns PARSE_OK");
+    ASSERT(req.body_len == 5,                      "body complete: body_len correct");
+    ASSERT(memcmp(req.body, "hello", 5) == 0,      "body complete: body content correct");
+}
+
 static void test_root_path(void) {
     const char *raw =
         "GET / HTTP/1.1\r\n"
@@ -106,6 +134,8 @@ int main(void) {
     test_simple_get();
     test_post_with_body();
     test_incomplete();
+    test_body_incomplete();
+    test_body_complete();
     test_header_case_insensitive();
     test_root_path();
 

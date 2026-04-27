@@ -2,42 +2,30 @@
 
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
 
-/* Write entire buffer, retrying on short writes. */
-static int write_all(int fd, const char *buf, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t w = write(fd, buf + sent, len - sent);
-        if (w < 0) { perror("write"); return -1; }
-        sent += (size_t)w;
+/* write response headers + body into conn->wbuf; the event loop drains it to the socket */
+static void send_response(conn_t *conn, const char *status, const char *body) {
+    size_t body_len = strlen(body); 
+    const char *conn_hdr = conn->keep_alive ? "keep-alive" : "close"; // if client keep alive then we oblige else close
+    int n = snprintf(conn->wbuf + conn->wbuf_len, WBUF_SIZE - conn->wbuf_len, 
+        "HTTP/1.1 %s\r\nContent-Length: %zu\r\nConnection: %s\r\n\r\n",
+        status, body_len, conn_hdr); // write the status line, content length header, and connection header into the write buffer. 
+    if (n <= 0 || (size_t)n >= WBUF_SIZE - conn->wbuf_len) return;
+    conn->wbuf_len += (size_t)n;
+    if (body_len > 0 && body_len <= WBUF_SIZE - conn->wbuf_len) { 
+        memcpy(conn->wbuf + conn->wbuf_len, body, body_len); // copy the response body into the write buffer 
+        conn->wbuf_len += body_len;
     }
-    return 0;
 }
 
-/* Send a minimal HTTP/1.1 response with a plain-text body. */
-static void send_response(int conn_fd, const char *status, const char *body) {
-    char header[256];
-    size_t body_len = strlen(body);
-    int n = snprintf(header, sizeof(header),
-        "HTTP/1.1 %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-        status, body_len);
-    write_all(conn_fd, header, (size_t)n);
-    write_all(conn_fd, body, body_len);
-}
+/* --- handlers --- */
 
-/* ------------------------------------------------------------------ */
-/* Handlers                                                             */
-/* ------------------------------------------------------------------ */
-
-static void handle_health(const http_request_t *req, int conn_fd) {
+static void handle_health(const http_request_t *req, conn_t *conn) {
     (void)req;
-    send_response(conn_fd, "200 OK", "OK");
+    send_response(conn, "200 OK", "OK");
 }
 
-/* ------------------------------------------------------------------ */
-/* Route table                                                          */
-/* ------------------------------------------------------------------ */
+/* --- route table --- */
 
 typedef struct {
     const char *method;
@@ -51,21 +39,21 @@ static const route_t routes[] = {
 
 #define NROUTES (sizeof(routes) / sizeof(routes[0]))
 
-void dispatch(const http_request_t *req, int conn_fd) {
+void dispatch(const http_request_t *req, conn_t *conn) {
     int path_matched = 0;
 
     for (size_t i = 0; i < NROUTES; i++) {
         if (strcmp(routes[i].path, req->path) != 0) continue;
         path_matched = 1;
         if (strcmp(routes[i].method, req->method) == 0) {
-            routes[i].handler(req, conn_fd);
+            routes[i].handler(req, conn);
             return;
         }
     }
 
     if (path_matched) {
-        send_response(conn_fd, "405 Method Not Allowed", "Method Not Allowed");
+        send_response(conn, "405 Method Not Allowed", "Method Not Allowed");
     } else {
-        send_response(conn_fd, "404 Not Found", "Not Found");
+        send_response(conn, "404 Not Found", "Not Found");
     }
 }

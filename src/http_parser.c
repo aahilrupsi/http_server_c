@@ -139,7 +139,8 @@ parse_result_t parse_request(const char *buf, size_t len, http_request_t *req) {
     if (content_length_str) {
         size_t expected = (size_t)atol(content_length_str); // what sender promised
         size_t available = buf_end - body_start; // how much body data we have in buffer
-        req->body_len = available < expected ? available : expected; // use the smaller of the two to avoid reading past the buffer
+        if (available < expected) return PARSE_BODY_INCOMPLETE;
+        req->body_len = expected;
     } else {
         req->body_len = 0;
     }

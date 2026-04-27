@@ -27,7 +27,8 @@ typedef struct {
 
 typedef enum {
     PARSE_OK,
-    PARSE_INCOMPLETE, /* haven't received full headers yet */
+    PARSE_INCOMPLETE,      /* haven't received full headers yet */
+    PARSE_BODY_INCOMPLETE, /* headers done but body hasn't fully arrived */
     PARSE_ERROR,
 } parse_result_t;
 

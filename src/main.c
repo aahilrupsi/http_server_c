@@ -1,6 +1,7 @@
 #include <arpa/inet.h> /* for inet_ntoa() */
 #include <netinet/in.h> /* for sockaddr_in */
-#include <errno.h> 
+#include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,23 +9,11 @@
 #include <sys/socket.h> /* for socket(), bind(), listen(), accept() */
 #include <unistd.h>  /* for close() */
 #include "connection.h"
+#include "event_loop.h"
 
-/*
-signal handling logic:
-crl+c sends SIGINT to the process which by default tells kernel to kill it, we override this using signaction() to replace this w my own function (handle_sigint).
-In handle_sigint, we set a global variable g_running to 0, which is checked in the main loop. When g_running is set to 0, the main loop will break and the server will cleanly shut down by closing the server socket and exiting.
-
-complete sequence is:
-crtl+c, kernel sends SIGINT to process, which interrupts accept() syscall mid-block and causes it to return -1 with errno set to EINTR and runs handle_sigint() which sets g_running to 0, kernel returns control to main loop, which checks errno=EINTR and g_running and breaks out of the loop, then closes server socket and exits.
-*/
-
-/* set by SIGINT handler; volatile so compiler never caches it in a register ; sig_atomic_t is c standard type for atomic operations (CPU wont break up operations into multiple steps which could break) - int could work too but this is better*/
-static volatile sig_atomic_t g_running = 1;
-
-static void handle_sigint(int sig) { 
-    /* sig is the signal number that was received, but we don't need it here, so we cast it to void to avoid unused parameter warnings. */
+static void handle_sigint(int sig) {
     (void)sig;
-    g_running = 0;
+    el_stop();
 }
 
 #define PORT     8082
@@ -32,7 +21,7 @@ static void handle_sigint(int sig) {
 
 int main(void) {
     int server_fd;
-    struct sockaddr_in addr; 
+    struct sockaddr_in addr;
     /* struct sockaddr_in is the IPv4 socket address structure, containing the address family, port, IPv4 address, length, and padding bytes for use with internet-style socket APIs. */
     /* we r limiting ourselves to IPv4 for now*/
     /* AF_INET = IPv4, SOCK_STREAM = TCP */
@@ -49,6 +38,10 @@ int main(void) {
         exit(EXIT_FAILURE);
     }
 
+    /* set non-blocking so accept() returns EAGAIN when no connection is waiting */
+    int flags = fcntl(server_fd, F_GETFL, 0);
+    fcntl(server_fd, F_SETFL, flags | O_NONBLOCK);
+
     memset(&addr, 0, sizeof(addr));
     addr.sin_family      = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;   /* bind to all interfaces */
@@ -59,10 +52,9 @@ int main(void) {
         exit(EXIT_FAILURE);
     }
 
-    if (listen(server_fd, BACKLOG) < 0) { 
+    if (listen(server_fd, BACKLOG) < 0) {
         /* listen() is used to mark the socket as a passive socket that will be used to accept incoming connection requests. After BACKLOG connections: starts rejecting new connection attempts. */
         /* listen() vs accept() : socket transitions from a "bound" state to a "listening" state VS moves pending connection from the queue to active connection*/
-        /* kqueue is _ - TODO*/
         perror("listen");
         exit(EXIT_FAILURE);
     }
@@ -71,30 +63,11 @@ int main(void) {
     sa.sa_handler = handle_sigint;
     sigaction(SIGINT, &sa, NULL);
 
+    if (el_init() < 0) exit(EXIT_FAILURE);
+    el_add(server_fd, EL_READ, conn_accept_cb, NULL);
+
     printf("Listening on port %d\n", PORT);
-
-    /* single-connection loop for now — accept, echo, repeat */
-    while (g_running) {
-        struct sockaddr_in client_addr;
-        socklen_t client_len = sizeof(client_addr);
-
-        int conn_fd = accept(server_fd, (struct sockaddr *)&client_addr, &client_len);
-        if (conn_fd < 0) {
-            /* errno is a global int the kernel sets when a syscall fails to tell u why it failed. EINTR means interrupted by signal. we handle this to prevent perror from printing an error message */
-            if (errno == EINTR) break; /* signal interrupted accept(), check g_running */
-            
-            perror("accept");
-            continue;
-        }
-
-        printf("Connection from %s:%d\n",
-               inet_ntoa(client_addr.sin_addr),
-               ntohs(client_addr.sin_port));
-
-        handle_connection(conn_fd);
-        close(conn_fd);
-        printf("Connection closed\n");
-    }
+    el_run();
 
     close(server_fd);
     return 0;
